@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -1891,6 +1894,7 @@ class RunOncePriorityTests(OfflineTestCase):
             always_test_nodes=False,
             include_groups=False,
             no_free_backup=False,
+            no_antigravity_probe=True,
             trusted_profile_uid=None,
             proxy_port=None,
         )
@@ -2156,6 +2160,201 @@ class MinimalSecurityTests(OfflineTestCase):
             self.assertEqual("final content", target.read_text(encoding="utf-8"))
             self.assertEqual(0o600, stat.S_IMODE(target.stat().st_mode))
             self.assertEqual([target], list(target.parent.iterdir()))
+
+    def test_parse_physical_egress_interface_skips_virtual_tunnels(self) -> None:
+        macos_netstat = "\n".join(
+            [
+                "Destination        Gateway            Flags               Netif Expire",
+                "default            link#24            UCSg                utun4",
+                "default            192.168.0.1        UGScIg              en0",
+                "127                127.0.0.1          UCS                 lo0",
+            ]
+        )
+        self.assertEqual(
+            "en0",
+            monitor.parse_macos_default_physical_interface(macos_netstat),
+        )
+
+        linux_ip_route = "\n".join(
+            [
+                "default dev utun0 proto static scope link metric 50",
+                "default via 192.168.1.1 dev eth0 proto dhcp metric 100",
+            ]
+        )
+        self.assertEqual(
+            "eth0",
+            monitor.parse_linux_default_physical_interface(linux_ip_route),
+        )
+
+    def test_isolated_interface_and_runtime_rebuild_follow_tun_state(self) -> None:
+        with mock.patch.object(
+            monitor,
+            "detect_physical_egress_interface",
+            return_value="en0",
+        ) as detect:
+            self.assertEqual(
+                "",
+                monitor.isolated_interface_name_for_configs({"tun": {"enable": False}}),
+            )
+            detect.assert_not_called()
+            self.assertEqual(
+                "en0",
+                monitor.isolated_interface_name_for_configs({"tun": {"enable": True}}),
+            )
+            detect.assert_called_once_with()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            profile_path = Path(temp_dir) / "sub.yaml"
+            profile_path.write_text(
+                json.dumps(
+                    {
+                        "proxies": [
+                            {
+                                "name": "NodeA",
+                                "type": "ss",
+                                "server": "198.51.100.1",
+                                "port": 443,
+                                "cipher": "aes-256-gcm",
+                                "password": "secret",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            profile = monitor.RemoteProfile(
+                uid="p1",
+                name="Sub1",
+                path=profile_path,
+                source_type="owned",
+            )
+            args = SimpleNamespace(_isolated_interface_name="en0")
+            config, _targets, _count = monitor.build_all_profiles_config(
+                args,
+                controller_port=19091,
+                mixed_port=17891,
+                profiles=[profile],
+            )
+            self.assertEqual("en0", config.get("interface-name"))
+
+            no_tun_config, _targets, _count = monitor.build_all_profiles_config(
+                SimpleNamespace(_isolated_interface_name=""),
+                controller_port=19091,
+                mixed_port=17891,
+                profiles=[profile],
+            )
+            self.assertNotIn("interface-name", no_tun_config)
+
+            process = mock.Mock()
+            process.poll.return_value = None
+            existing = SimpleNamespace(
+                process=process,
+                profiles_fingerprint=monitor.profiles_fingerprint([profile]),
+                interface_name="",
+                close=mock.Mock(),
+            )
+            replacement = object()
+            with mock.patch.object(
+                monitor,
+                "start_all_profiles_runtime",
+                return_value=replacement,
+            ) as start:
+                rebuilt = monitor.ensure_profiles_runtime(
+                    args,
+                    existing,
+                    [profile],
+                    "自有订阅",
+                )
+            existing.close.assert_called_once_with()
+            start.assert_called_once()
+            self.assertIs(replacement, rebuilt)
+
+    def test_parse_vless_link_preserves_client_fingerprint(self) -> None:
+        link = (
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.9:443"
+            "?encryption=none&flow=xtls-rprx-vision&security=reality"
+            "&sni=example.com&fp=chrome&pbk=PUBKEY123&sid=abcd#RealityNode"
+        )
+        proxy = monitor.parse_vless_link(link)
+        self.assertIsNotNone(proxy)
+        assert proxy is not None
+        self.assertEqual("chrome", proxy.get("client-fingerprint"))
+        self.assertEqual(
+            {"public-key": "PUBKEY123", "short-id": "abcd"},
+            proxy.get("reality-opts"),
+        )
+        self.assertEqual("example.com", proxy.get("servername"))
+        self.assertTrue(proxy.get("tls"))
+
+    def test_discover_free_profiles_uses_fallback_and_preserves_valid_cache_on_empty_html(
+        self,
+    ) -> None:
+        primary_url = monitor.DEFAULT_FREE_SUBSCRIPTION_URLS[1]
+        fallback_url = monitor.FREE_SUBSCRIPTION_FALLBACK_URLS[primary_url][0]
+        valid_sub = (
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.9:443"
+            "?security=reality&sni=example.com&fp=firefox&pbk=KEY#Node1\n"
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_dir = Path(temp_dir)
+            args = SimpleNamespace(
+                no_free_backup=False,
+                free_url=[],
+                free_cache_ttl=1800,
+                free_fetch_timeout=10,
+            )
+
+            def fetch_primary_html_fallback_ok(url: str, timeout: int = 30) -> str:
+                if url == primary_url:
+                    return "<html><body>rate limited</body></html>"
+                if url == fallback_url:
+                    return valid_sub
+                raise RuntimeError("unexpected url")
+
+            with (
+                mock.patch.object(monitor, "DEFAULT_CACHE_DIR", cache_dir),
+                mock.patch.object(
+                    monitor,
+                    "free_subscription_urls",
+                    return_value=[primary_url],
+                ),
+                mock.patch.object(
+                    monitor,
+                    "fetch_url_text",
+                    side_effect=fetch_primary_html_fallback_ok,
+                ),
+            ):
+                profiles = monitor.discover_free_profiles(args)
+
+            self.assertEqual(1, len(profiles))
+            cached_data = json.loads(profiles[0].path.read_text(encoding="utf-8"))
+            self.assertEqual(1, len(cached_data["proxies"]))
+            self.assertEqual("firefox", cached_data["proxies"][0]["client-fingerprint"])
+
+            # Expire cache and return empty HTML from all URLs: valid cache must stay intact.
+            old_ts = time.time() - 7200
+            os.utime(profiles[0].path, (old_ts, old_ts))
+            with (
+                mock.patch.object(monitor, "DEFAULT_CACHE_DIR", cache_dir),
+                mock.patch.object(
+                    monitor,
+                    "free_subscription_urls",
+                    return_value=[primary_url],
+                ),
+                mock.patch.object(
+                    monitor,
+                    "fetch_url_text",
+                    return_value="<html>still broken</html>",
+                ),
+            ):
+                profiles_after = monitor.discover_free_profiles(args)
+
+            self.assertEqual(1, len(profiles_after))
+            preserved_data = json.loads(
+                profiles_after[0].path.read_text(encoding="utf-8")
+            )
+            self.assertEqual(1, len(preserved_data["proxies"]))
 
 
 if __name__ == "__main__":

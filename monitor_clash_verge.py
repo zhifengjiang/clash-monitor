@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-在终端持续监控本地 Clash Verge / Mihomo 的 ChatGPT 连通性。
+在终端持续监控本地 Clash Verge / Mihomo 的 Codex 和 Antigravity 连通性。
 
 示例：
   ./monitor_clash_verge.py
@@ -44,6 +44,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
+import antigravity_probe
 import codex_probe
 
 
@@ -55,9 +56,45 @@ DEFAULT_CHATGPT_WEB_URL = "https://chatgpt.com/"
 DEFAULT_EXCLUDE_REGEX = r"香港|港|🇭🇰|Hong\s*Kong|HongKong|\bHKG\b|\bHK(?:\b|[0-9_-])"
 DEFAULT_SKIP_CANDIDATE_REGEX = r"剩余流量|套餐到期|距离下次重置|Traffic|Expire|Reset"
 DEFAULT_FREE_SUBSCRIPTION_URLS = (
-    "https://ghfile.geekertao.top/https://github.com/PuddinCat/BestClash/blob/main/proxies.yaml",
-    "https://proxy.v2gh.com/https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
+    "https://raw.githubusercontent.com/PuddinCat/BestClash/main/proxies.yaml",
+    "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
     "https://raw.githubusercontent.com/shaoyouvip/free/refs/heads/main/all.yaml",
+)
+FREE_SUBSCRIPTION_FALLBACK_URLS: dict[str, tuple[str, ...]] = {
+    "https://raw.githubusercontent.com/PuddinCat/BestClash/main/proxies.yaml": (
+        "https://cdn.jsdelivr.net/gh/PuddinCat/BestClash@main/proxies.yaml",
+        "https://fastly.jsdelivr.net/gh/PuddinCat/BestClash@main/proxies.yaml",
+    ),
+    "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub": (
+        "https://cdn.jsdelivr.net/gh/Pawdroid/Free-servers@main/sub",
+        "https://fastly.jsdelivr.net/gh/Pawdroid/Free-servers@main/sub",
+    ),
+    "https://raw.githubusercontent.com/shaoyouvip/free/refs/heads/main/all.yaml": (
+        "https://cdn.jsdelivr.net/gh/shaoyouvip/free@main/all.yaml",
+        "https://fastly.jsdelivr.net/gh/shaoyouvip/free@main/all.yaml",
+    ),
+}
+VIRTUAL_INTERFACE_PREFIXES = (
+    "utun",
+    "tun",
+    "tap",
+    "lo",
+    "bridge",
+    "awdl",
+    "llw",
+    "anpi",
+    "gif",
+    "stf",
+    "ipsec",
+    "ppp",
+    "wg",
+    "tailscale",
+    "feth",
+    "vmenet",
+    "vmnet",
+    "docker",
+    "br-",
+    "veth",
 )
 ANSI_GREEN = "\033[32m"
 ANSI_RED = "\033[31m"
@@ -194,6 +231,7 @@ class AllProfilesRuntime:
     mixed_port: int
     profiles_fingerprint: str
     label: str = "订阅"
+    interface_name: str = ""
 
     def close(self) -> None:
         if self.process and self.process.poll() is None:
@@ -220,6 +258,21 @@ class RunOutcome:
     route_ok: bool | None = None
     log_state: tuple[Any, ...] | None = None
     had_errors: bool = False
+    active_node_since: float = 0.0
+    last_antigravity_node: str = ""
+
+
+@dataclass(frozen=True)
+class AntigravityRouteResult:
+    ok: bool
+    api_ok: bool
+    api_message: str
+    region_ok: bool
+    region_line: str
+    region_reason: str = ""
+    api_node: str = ""
+    google_country: str = ""
+    cloudflare_country: str = ""
 
 
 @dataclass(frozen=True)
@@ -696,6 +749,9 @@ def parse_vless_link(line: str) -> dict[str, Any] | None:
     servername = first_param(params, "sni", "servername")
     if servername:
         proxy["servername"] = servername
+    fingerprint = first_param(params, "fp", "fingerprint", "client-fingerprint")
+    if fingerprint:
+        proxy["client-fingerprint"] = fingerprint
     if bool_param(params, "allowInsecure", "insecure"):
         proxy["skip-cert-verify"] = True
     network = first_param(params, "type", "network")
@@ -846,6 +902,12 @@ def write_free_profile_from_text(url: str, name: str, text: str, output_path: Pa
     return len(cleaned)
 
 
+def candidate_fetch_urls(url: str) -> list[str]:
+    candidates = [url]
+    candidates.extend(FREE_SUBSCRIPTION_FALLBACK_URLS.get(url, ()))
+    return list(dict.fromkeys(candidates))
+
+
 def discover_free_profiles(args: argparse.Namespace) -> list[RemoteProfile]:
     if args.no_free_backup:
         return []
@@ -864,31 +926,53 @@ def discover_free_profiles(args: argparse.Namespace) -> list[RemoteProfile]:
         )
 
         if expired:
-            try:
-                text = fetch_url_text(url, timeout=args.free_fetch_timeout)
-                secure_write_text(raw_cache_path, text)
-                count = write_free_profile_from_text(url, name, text, cache_path)
-                write_cache_metadata(
-                    meta_cache_path,
-                    url=url,
-                    name=name,
-                    profile_path=cache_path,
-                    raw_path=raw_cache_path,
-                    node_count=count,
-                    ttl_seconds=args.free_cache_ttl,
-                )
-                log(
-                    f"免费订阅：已刷新 {name}，节点数={count}，"
-                    f"本地缓存={cache_path}，来源={safe_url_label(url)}"
-                )
-            except Exception as exc:
+            refreshed = False
+            last_error: Exception | None = None
+            for fetch_url in candidate_fetch_urls(url):
+                try:
+                    text = fetch_url_text(fetch_url, timeout=args.free_fetch_timeout)
+                    with tempfile.TemporaryDirectory(prefix="clash-free-stage-") as stage_dir:
+                        staged_profile = Path(stage_dir) / "profile.yaml"
+                        count = write_free_profile_from_text(
+                            fetch_url,
+                            name,
+                            text,
+                            staged_profile,
+                        )
+                        if count <= 0:
+                            raise ProfileError("订阅未解析出任何有效节点")
+                        staged_text = staged_profile.read_text(encoding="utf-8")
+                    secure_write_text(raw_cache_path, text)
+                    secure_write_text(cache_path, staged_text)
+                    write_cache_metadata(
+                        meta_cache_path,
+                        url=url,
+                        name=name,
+                        profile_path=cache_path,
+                        raw_path=raw_cache_path,
+                        node_count=count,
+                        ttl_seconds=args.free_cache_ttl,
+                    )
+                    source_note = safe_url_label(url)
+                    if fetch_url != url:
+                        source_note = f"{source_note}（回退拉取：{safe_url_label(fetch_url)}）"
+                    log(
+                        f"免费订阅：已刷新 {name}，节点数={count}，"
+                        f"本地缓存={cache_path}，来源={source_note}"
+                    )
+                    refreshed = True
+                    break
+                except Exception as exc:
+                    last_error = exc
+            if not refreshed:
+                error_text = zh_error(str(last_error)) if last_error is not None else "未知错误"
                 if cache_path.exists():
                     log(
                         f"免费订阅：刷新 {name} 失败，使用旧缓存={cache_path}："
-                        f"{zh_error(str(exc))}"
+                        f"{error_text}"
                     )
                 else:
-                    log(f"免费订阅：刷新 {name} 失败且无缓存，跳过：{zh_error(str(exc))}")
+                    log(f"免费订阅：刷新 {name} 失败且无缓存，跳过：{error_text}")
                     continue
         else:
             remaining = int(args.free_cache_ttl - (time.time() - cache_path.stat().st_mtime))
@@ -1234,11 +1318,78 @@ def profiles_fingerprint(profiles: list[RemoteProfile]) -> str:
     return digest.hexdigest()
 
 
+def is_virtual_interface_name(name: str) -> bool:
+    lowered = name.strip().lower()
+    if not lowered:
+        return True
+    return any(lowered.startswith(prefix) for prefix in VIRTUAL_INTERFACE_PREFIXES)
+
+
+def parse_macos_default_physical_interface(netstat_output: str) -> str:
+    for raw_line in netstat_output.splitlines():
+        parts = raw_line.split()
+        if len(parts) < 4 or parts[0] != "default":
+            continue
+        iface = parts[3].strip()
+        if iface and not is_virtual_interface_name(iface):
+            return iface
+    return ""
+
+
+def parse_linux_default_physical_interface(ip_route_output: str) -> str:
+    for raw_line in ip_route_output.splitlines():
+        parts = raw_line.split()
+        if "dev" not in parts:
+            continue
+        dev_index = parts.index("dev")
+        if dev_index + 1 >= len(parts):
+            continue
+        iface = parts[dev_index + 1].strip()
+        if iface and not is_virtual_interface_name(iface):
+            return iface
+    return ""
+
+
+def detect_physical_egress_interface() -> str:
+    try:
+        if sys.platform == "darwin":
+            completed = subprocess.run(
+                ["netstat", "-rn", "-f", "inet"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if completed.returncode == 0:
+                return parse_macos_default_physical_interface(completed.stdout)
+        elif sys.platform.startswith("linux"):
+            completed = subprocess.run(
+                ["ip", "-4", "route", "show", "default"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if completed.returncode == 0:
+                return parse_linux_default_physical_interface(completed.stdout)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return ""
+
+
+def isolated_interface_name_for_configs(configs: dict[str, Any]) -> str:
+    tun = get_config_value(configs, "tun")
+    if isinstance(tun, dict) and tun.get("enable") is True:
+        return detect_physical_egress_interface()
+    return ""
+
+
 def build_all_profiles_config(
     args: argparse.Namespace,
     controller_port: int,
     mixed_port: int,
     profiles: list[RemoteProfile] | None = None,
+    interface_name: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, NodeTarget], int]:
     profiles = profiles if profiles is not None else discover_remote_profiles(args)
     if not profiles:
@@ -1308,6 +1459,13 @@ def build_all_profiles_config(
         ],
         "rules": ["MATCH,ALL_SUBSCRIPTIONS"],
     }
+    resolved_interface = (
+        interface_name
+        if interface_name is not None
+        else str(getattr(args, "_isolated_interface_name", "") or "")
+    ).strip()
+    if resolved_interface:
+        config["interface-name"] = resolved_interface
     return config, targets, len(profiles)
 
 
@@ -1334,11 +1492,13 @@ def start_all_profiles_runtime(
     config_path = temp_path / "all-profiles.yaml"
     log_path = temp_path / "mihomo.log"
 
+    interface_name = str(getattr(args, "_isolated_interface_name", "") or "").strip()
     config, targets, profile_count = build_all_profiles_config(
         args,
         controller_port=controller_port,
         mixed_port=mixed_port,
         profiles=profiles,
+        interface_name=interface_name,
     )
     config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1376,6 +1536,7 @@ def start_all_profiles_runtime(
                 mixed_port=mixed_port,
                 profiles_fingerprint=fingerprint,
                 label=label,
+                interface_name=interface_name,
             )
         except ApiError as exc:
             last_error = str(exc)
@@ -1917,6 +2078,138 @@ def system_proxy_status(port: int | None, configs: dict[str, Any]) -> tuple[bool
         status = "警告：未完整接入当前 Clash；请在 Clash Verge 开启系统代理并核对端口"
         ok = False
     return ok, f"系统代理：{status}；" + "，".join(details)
+
+
+def antigravity_switch_enabled(args: argparse.Namespace) -> bool:
+    return (
+        not getattr(args, "no_antigravity_probe", False)
+        and bool(getattr(args, "antigravity_switch", False))
+    )
+
+
+def antigravity_blocked_regions(args: argparse.Namespace) -> frozenset[str]:
+    regions = getattr(args, "antigravity_blocked_regions", None)
+    if regions is None:
+        return antigravity_probe.DEFAULT_UNSUPPORTED_REGIONS
+    return frozenset(regions)
+
+
+def antigravity_timeout_s(args: argparse.Namespace) -> float:
+    return float(getattr(args, "timeout", 5000)) / 1000.0
+
+
+def antigravity_domain_route_warnings(
+    proxies: dict[str, Any] | None,
+    configs: dict[str, Any] | None,
+    rules: list[dict[str, Any]] | None,
+    api_node: str = "",
+) -> list[str]:
+    if not proxies or not isinstance(configs, dict) or rules is None:
+        return []
+    base_chain = current_route_chain(proxies, configs, rules, antigravity_probe.MODELS_URL)
+    base_node = api_node or (base_chain[-1] if base_chain else "")
+    if not base_node:
+        return []
+    warnings: list[str] = []
+    for host, url in (
+        (antigravity_probe.AICODE_HOST, antigravity_probe.AICODE_URL),
+        (antigravity_probe.GENAI_HOST, antigravity_probe.GENAI_URL),
+    ):
+        chain = current_route_chain(proxies, configs, rules, url)
+        node = chain[-1] if chain else ""
+        if node and node != base_node:
+            warnings.append(f"{host} 路由到 {short(node, 48)}（与主接口节点 {short(base_node, 48)} 不同）")
+    return warnings
+
+
+def check_antigravity_route(
+    controller: Controller,
+    port: int,
+    timeout: float,
+    *,
+    blocked_regions: frozenset[str] = antigravity_probe.DEFAULT_UNSUPPORTED_REGIONS,
+    proxies: dict[str, Any] | None = None,
+    configs: dict[str, Any] | None = None,
+    rules: list[dict[str, Any]] | None = None,
+) -> AntigravityRouteResult:
+    nodes: dict[str, str] = {}
+
+    def observe_connection(host: str, source_port: int) -> None:
+        try:
+            data = api_json(controller, "/connections", timeout=1.0)
+        except ApiError:
+            return
+        connections = data.get("connections") if isinstance(data, dict) else None
+        if not isinstance(connections, list):
+            return
+        for connection in connections:
+            if not isinstance(connection, dict):
+                continue
+            metadata = connection.get("metadata")
+            if (not isinstance(metadata, dict) or metadata.get("host") != host
+                    or metadata.get("sourceIP") not in ("127.0.0.1", "::ffff:127.0.0.1")
+                    or str(metadata.get("sourcePort")) != str(source_port)):
+                continue
+            chain = connection.get("chains")
+            if isinstance(chain, list) and chain and isinstance(chain[0], str):
+                nodes[host] = chain[0]
+                return
+
+    api_ok, api_message = antigravity_probe.check(port, timeout, observe_connection=observe_connection)
+    google_country = antigravity_probe.trace_google_region(
+        port, timeout, observe_connection=observe_connection,
+    )
+    cf_country = antigravity_probe.trace_exit_region(
+        port, timeout, observe_connection=observe_connection,
+    )
+    raw_api_node = nodes.get(antigravity_probe.MODELS_HOST, "")
+    raw_google_node = nodes.get(antigravity_probe.GOOGLE_REGION_HOST, "")
+    raw_cf_node = nodes.get(antigravity_probe.EXIT_TRACE_HOST, "")
+    extra_warnings = antigravity_domain_route_warnings(proxies, configs, rules, raw_api_node)
+    evaluation = antigravity_probe.evaluate_region(
+        google_country,
+        cf_country,
+        api_node=short(raw_api_node, 64) if raw_api_node else "",
+        google_node=short(raw_google_node, 64) if raw_google_node else "",
+        cloudflare_node=short(raw_cf_node, 64) if raw_cf_node else "",
+        blocked_regions=blocked_regions,
+        extra_warnings=extra_warnings,
+    )
+    return AntigravityRouteResult(
+        ok=api_ok and evaluation.ok,
+        api_ok=api_ok,
+        api_message=api_message,
+        region_ok=evaluation.ok,
+        region_line=evaluation.line,
+        region_reason=evaluation.reason,
+        api_node=raw_api_node,
+        google_country=evaluation.google_country,
+        cloudflare_country=evaluation.cloudflare_country,
+    )
+
+
+def verify_route_for_switch(
+    args: argparse.Namespace,
+    port: int,
+    *,
+    controller: Controller | None = None,
+    attempts: int | None = None,
+) -> tuple[bool | None, str]:
+    ok, message = guarded_comprehensive_route_check(args, port, attempts=attempts)
+    if ok is not True or not antigravity_switch_enabled(args):
+        return ok, message
+    blocked = antigravity_blocked_regions(args)
+    timeout_s = antigravity_timeout_s(args)
+    if controller is None:
+        ag_ok, ag_msg = antigravity_probe.check_candidate(
+            port, timeout_s, blocked_regions=blocked,
+        )
+        return ag_ok, f"{message}; {ag_msg}"
+    ag = check_antigravity_route(controller, port, timeout_s, blocked_regions=blocked)
+    if not ag.ok:
+        reason = ag.region_reason or ag.api_message
+        return False, f"{message}; Antigravity 未通过：{reason}（{ag.region_line}）"
+    return True, f"{message}; Antigravity 通过（{ag.region_line}）"
 
 
 def comprehensive_route_check(
@@ -3154,7 +3447,7 @@ def switch_to_full_subscription_node(
             continue
         if args.deep_probe_settle > 0:
             time.sleep(args.deep_probe_settle)
-        probe_ok, probe_message = guarded_comprehensive_route_check(
+        probe_ok, probe_message = verify_route_for_switch(
             args,
             all_profiles.mixed_port,
             attempts=1,
@@ -3314,7 +3607,7 @@ def switch_to_full_subscription_node(
                     return SwitchOutcome(route_ok=False, rollback_failed=True)
             continue
 
-        ok, message = guarded_comprehensive_route_check(args, mixed_port)
+        ok, message = verify_route_for_switch(args, mixed_port, controller=controller)
         log(
             f"  跨订阅切换复查：{'可用' if ok else '失败'} - "
             f"{zh_error(message)}"
@@ -3555,9 +3848,10 @@ def auto_switch_if_needed(
         ))
         if args.deep_probe_settle > 0:
             time.sleep(args.deep_probe_settle)
-        ok, message = guarded_comprehensive_route_check(
+        ok, message = verify_route_for_switch(
             args,
             mixed_port,
+            controller=controller,
             attempts=1,
         )
         log(f"  自动切换复查：{'可用' if ok else '失败'} - {zh_error(message)}")
@@ -3786,12 +4080,19 @@ def ensure_profiles_runtime(
     label: str,
 ) -> AllProfilesRuntime:
     expected_fingerprint = profiles_fingerprint(profiles)
+    expected_interface = str(getattr(args, "_isolated_interface_name", "") or "").strip()
     if runtime is not None:
         process_alive = runtime.process is not None and runtime.process.poll() is None
         unchanged = runtime.profiles_fingerprint == expected_fingerprint
-        if process_alive and unchanged:
+        interface_unchanged = getattr(runtime, "interface_name", "") == expected_interface
+        if process_alive and unchanged and interface_unchanged:
             return runtime
-        reason = "临时核心已退出" if not process_alive else "订阅内容已更新"
+        if not process_alive:
+            reason = "临时核心已退出"
+        elif not unchanged:
+            reason = "订阅内容已更新"
+        else:
+            reason = "出口网卡已变化"
         log(f"{label}：{reason}，正在重建隔离测试核心。")
         runtime.close()
     return start_all_profiles_runtime(args, profiles=profiles, label=label)
@@ -3828,7 +4129,7 @@ def print_header(
     mode = get_config_value(configs, "mode") or "未知"
 
     log("=" * 88)
-    log(f"{now} | Codex 真实连通性监控 | 模式={mode}")
+    log(f"{now} | Clash Verge 连通性监控 | 模式={mode}")
 
 
 def run_once(
@@ -3842,11 +4143,14 @@ def run_once(
     route_failure_streak: int = 0,
     active_config_path: str = "",
     previous_log_state: tuple[Any, ...] | None = None,
+    active_node_since: float | None = None,
+    last_antigravity_node: str = "",
 ) -> RunOutcome:
     args._round_probe_had_errors = False
     args._route_probe_had_errors = False
     configs_data = api_json(controller, "/configs", timeout=5.0)
     configs = configs_data if isinstance(configs_data, dict) else {}
+    args._isolated_interface_name = isolated_interface_name_for_configs(configs)
     proxies_data = api_json(controller, "/proxies", timeout=8.0)
     proxies = proxies_data.get("proxies", {}) if isinstance(proxies_data, dict) else {}
     if not isinstance(proxies, dict):
@@ -3867,6 +4171,73 @@ def run_once(
 
     mixed_port = mixed_port_from(args, configs, hints)
     system_proxy_ok, system_proxy_line = system_proxy_status(mixed_port, configs)
+    rules = fetch_rules(controller)
+
+    antigravity_ok, antigravity_line, exit_region_line = True, "", ""
+    ag_result: AntigravityRouteResult | None = None
+    ag_route_chain: list[str] = []
+    if not getattr(args, "no_antigravity_probe", False):
+        ag_route_chain = current_route_chain(proxies, configs, rules, antigravity_probe.MODELS_URL)
+        if mixed_port:
+            ag_result = check_antigravity_route(
+                controller,
+                mixed_port,
+                antigravity_timeout_s(args),
+                blocked_regions=antigravity_blocked_regions(args),
+                proxies=proxies,
+                configs=configs,
+                rules=rules,
+            )
+            antigravity_ok = ag_result.ok
+            antigravity_message = ag_result.api_message
+            if ag_result.api_ok and not ag_result.region_ok and ag_result.region_reason:
+                antigravity_message = f"{ag_result.api_message}；{ag_result.region_reason}"
+            exit_region_line = ag_result.region_line
+        else:
+            antigravity_ok, antigravity_message = False, "跳过（未找到 mixed-port）"
+        antigravity_line = f"Antigravity API：{antigravity_message}"
+
+    current_ag_node = ""
+    if ag_result is not None and ag_result.api_node:
+        current_ag_node = ag_result.api_node
+    elif proxies and ag_route_chain:
+        current_ag_node = ag_route_chain[-1]
+
+    now_ts = time.time()
+    if active_node_since is None:
+        node_since = now_ts
+    elif last_antigravity_node and current_ag_node and current_ag_node != last_antigravity_node:
+        node_since = now_ts
+    else:
+        node_since = active_node_since
+
+    explicit_client_log = getattr(args, "antigravity_client_log", None)
+    client_region_line = ""
+    client_log_tripped = False
+    if explicit_client_log:
+        denial, _state = antigravity_probe.latest_client_region_denial(explicit_client_log)
+        client_region_line = antigravity_probe.client_region_status(
+            explicit_client_log, active_since=node_since,
+        )
+        if (
+            not getattr(args, "no_antigravity_probe", False)
+            and denial is not None
+            and denial.timestamp >= node_since
+        ):
+            client_log_tripped = True
+    elif antigravity_switch_enabled(args) and antigravity_probe.DEFAULT_CLIENT_LOG.is_file():
+        denial, _state = antigravity_probe.latest_client_region_denial(
+            antigravity_probe.DEFAULT_CLIENT_LOG,
+        )
+        if denial is not None and denial.timestamp >= node_since:
+            client_log_tripped = True
+            client_region_line = (
+                f"Antigravity 客户端实时地区拒绝（{denial.label}，"
+                f"{denial.summary}，已触发当前节点熔断）"
+            )
+    if client_log_tripped:
+        antigravity_ok = False
+
     route_ok: bool | None = None
     if mixed_port:
         route_ok, message = guarded_comprehensive_route_check(args, mixed_port)
@@ -3874,14 +4245,30 @@ def run_once(
         route_line = f"{codex_probe.probe_label(args)}：{route_status} - {zh_error(message)}"
     else:
         route_line = "ChatGPT 路由：跳过 - 未找到 mixed-port；需要时可传 --proxy-port"
+    codex_ok = route_ok
+    if antigravity_switch_enabled(args) and not antigravity_ok and route_ok is True:
+        route_ok = False
+
     route_had_errors = route_ok is not True or args._route_probe_had_errors or not system_proxy_ok
     route_failure_streak = advance_route_failure_streak(
         route_ok,
         route_failure_streak,
     )
 
-    rules = fetch_rules(controller)
     route_chain = current_route_chain(proxies, configs, rules, getattr(args, "_codex_route_url", args.url))
+    switch_route_chain = (
+        ag_route_chain
+        if (
+            codex_ok is True
+            and not antigravity_ok
+            and ag_route_chain
+            and any(
+                isinstance(proxies.get(name), dict) and proxies[name].get("type") == "Selector"
+                for name in ag_route_chain
+            )
+        )
+        else route_chain
+    )
     active_source_type = route_source_type(
         route_chain,
         args,
@@ -3891,11 +4278,12 @@ def run_once(
         route_ok, controller.label, get_config_value(configs, "mode"), mixed_port,
         tuple(route_chain), active_source_type, active_config_path,
         codex_probe.probe_label(args),
-        system_proxy_line,
+        system_proxy_line, antigravity_line, exit_region_line, client_region_line,
     )
     state_changed = previous_log_state is not None and previous_log_state != log_state
     compact_log = (
         not route_had_errors
+        and antigravity_ok
         and not args.always_test_nodes
         and not (should_recover_trusted_route(active_source_type, args) and not args.current_only)
     )
@@ -3903,12 +4291,18 @@ def run_once(
         print_header(controller, version, configs, mixed_port, args.url)
         if state_changed:
             log("监控状态已变化，输出本轮详情。")
-        log(route_line if route_ok else red(route_line))
+        log(route_line if codex_ok else red(route_line))
+        if antigravity_line:
+            log(antigravity_line if antigravity_ok else red(antigravity_line))
+        if exit_region_line:
+            log(exit_region_line if (ag_result is None or ag_result.region_ok) else red(exit_region_line))
+        if client_region_line:
+            log(red(client_region_line) if client_log_tripped else client_region_line)
         log(system_proxy_line if system_proxy_ok else red(system_proxy_line))
-        log(f"当前路径：{format_route_chain(route_chain)}")
+        log(f"Codex 当前路径：{format_route_chain(route_chain)}")
         log()
 
-    def finish(no_available: bool) -> RunOutcome:
+    def finish(no_available: bool, *, switched: bool = False) -> RunOutcome:
         return RunOutcome(
             owned_profiles=owned_profiles,
             free_profiles=free_profiles,
@@ -3919,9 +4313,11 @@ def run_once(
             route_ok=route_ok,
             log_state=log_state,
             had_errors=(
-                route_had_errors or args._round_probe_had_errors
+                route_had_errors or not antigravity_ok or args._round_probe_had_errors
                 or route_ok is not True or no_available
             ),
+            active_node_since=time.time() if switched else node_since,
+            last_antigravity_node="" if switched else current_ag_node,
         )
 
     if (
@@ -3969,7 +4365,7 @@ def run_once(
                 route_failure_streak = 0
                 route_ok = True
                 log(green("当前配置中的可信节点已恢复，已优先切回。"))
-                return finish(False)
+                return finish(False, switched=current_switch_outcome.switched)
             if current_switch_outcome.rollback_failed:
                 return finish(False)
 
@@ -4010,7 +4406,7 @@ def run_once(
                         free_profiles.close()
                         free_profiles = None
                     log(green("自有订阅已恢复，已优先切回自有节点。"))
-                    return finish(False)
+                    return finish(False, switched=switch_outcome.switched)
                 if switch_outcome.rollback_failed:
                     return finish(True)
             log(
@@ -4027,11 +4423,9 @@ def run_once(
                 free_profiles.close()
                 free_profiles = None
             if compact_log:
-                log(
-                    f"{time.strftime('%Y-%m-%d %H:%M:%S')} | "
-                    f"{codex_probe.probe_label(args)}：通过",
-                    flush=True,
-                )
+                summary = f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {codex_probe.probe_label(args)}：通过"
+                lines = (summary, antigravity_line, exit_region_line, client_region_line)
+                log(" | ".join(filter(None, lines)), flush=True)
             return finish(False)
 
     if args.current_only:
@@ -4043,7 +4437,7 @@ def run_once(
                 mixed_port,
                 route_ok,
                 args,
-                route_chain,
+                switch_route_chain,
                 trusted_names=trusted_base_names,
             )
             if switch_outcome.route_ok is True:
@@ -4052,7 +4446,7 @@ def run_once(
                 )
                 route_failure_streak = 0
                 route_ok = True
-                return finish(False)
+                return finish(False, switched=switch_outcome.switched)
             if switch_outcome.rollback_failed:
                 return finish(True)
         targets = collect_targets(proxies, include_groups=args.include_groups)
@@ -4082,7 +4476,7 @@ def run_once(
         mixed_port,
         route_ok,
         args,
-        route_chain,
+        switch_route_chain,
         allowed_source_types={"owned"},
         trusted_names=trusted_base_names,
     )
@@ -4090,11 +4484,11 @@ def run_once(
         active_source_type = "owned"
         route_failure_streak = 0
         route_ok = True
-        return finish(False)
+        return finish(False, switched=switch_outcome.switched)
     if switch_outcome.rollback_failed:
         return finish(True)
 
-    log("当前 ChatGPT 路由不可用，先检查自有全部订阅；如发现可用节点将优先切回/切到自有节点...")
+    log("当前路由不可用，先检查自有全部订阅；如发现可用节点将优先切回/切到自有节点...")
     owned_profiles = ensure_profiles_runtime(
         args,
         owned_profiles,
@@ -4102,10 +4496,15 @@ def run_once(
         "自有订阅",
     )
     temp_version = owned_profiles.version.get("version") if isinstance(owned_profiles.version, dict) else owned_profiles.version
+    iface_note = (
+        f"（绕过 TUN，绑定网卡 {owned_profiles.interface_name}）"
+        if getattr(owned_profiles, "interface_name", "")
+        else ""
+    )
     log(
         "节点范围：自有全部订阅 "
         f"({owned_profiles.profile_count} 个订阅，{owned_profiles.node_count} 个节点) "
-        f"通过 {owned_profiles.core_path.name} {temp_version or ''}".rstrip()
+        f"通过 {owned_profiles.core_path.name} {temp_version or ''}{iface_note}".rstrip()
     )
     owned_results = test_profiles_runtime(owned_profiles, args)
     print_results(owned_results, args)
@@ -4122,7 +4521,7 @@ def run_once(
             owned_results,
             owned_profiles,
             args,
-            route_chain,
+            switch_route_chain,
             active_config_path,
             allowed_source_types={"owned"},
         )
@@ -4132,11 +4531,11 @@ def run_once(
             route_failure_streak = 0
             route_ok = True
             active_config_path = switch_outcome.config_path or active_config_path
-            return finish(False)
+            return finish(False, switched=switch_outcome.switched)
         if switch_outcome.rollback_failed:
             return finish(True)
         if switch_outcome.route_ok is False:
-            log("  自有订阅切换：发现可用节点，但切换后当前 ChatGPT 路由仍不可用")
+            log("  自有订阅切换：发现可用节点，但切换后当前路由仍不可用")
 
     log("全部可信节点未恢复；现在检查当前已加载配置中的未知备用节点...")
     switch_outcome = auto_switch_if_needed(
@@ -4145,7 +4544,7 @@ def run_once(
         mixed_port,
         route_ok,
         args,
-        route_chain,
+        switch_route_chain,
         allowed_source_types={"unknown"},
         trusted_names=trusted_base_names,
     )
@@ -4153,7 +4552,7 @@ def run_once(
         active_source_type = switch_outcome.source_type or "unknown"
         route_failure_streak = 0
         route_ok = True
-        return finish(False)
+        return finish(False, switched=switch_outcome.switched)
     if switch_outcome.rollback_failed:
         return finish(True)
 
@@ -4171,7 +4570,7 @@ def run_once(
             owned_results,
             owned_profiles,
             args,
-            route_chain,
+            switch_route_chain,
             active_config_path,
             allowed_source_types={"unknown"},
         )
@@ -4181,7 +4580,7 @@ def run_once(
             route_failure_streak = 0
             route_ok = True
             active_config_path = switch_outcome.config_path or active_config_path
-            return finish(False)
+            return finish(False, switched=switch_outcome.switched)
         if switch_outcome.rollback_failed:
             return finish(True)
 
@@ -4196,7 +4595,7 @@ def run_once(
         mixed_port,
         route_ok,
         args,
-        route_chain,
+        switch_route_chain,
         allowed_source_types={"free"},
         trusted_names=trusted_base_names,
     )
@@ -4204,11 +4603,11 @@ def run_once(
         active_source_type = "free"
         route_failure_streak = 0
         route_ok = True
-        return finish(False)
+        return finish(False, switched=switch_outcome.switched)
     if switch_outcome.rollback_failed:
         return finish(True)
 
-    log("自有订阅暂未能恢复 ChatGPT，开始测试免费备用订阅...")
+    log("自有订阅暂未能恢复路由，开始测试免费备用订阅...")
     free_profiles_list = discover_free_profiles(args)
     if not free_profiles_list:
         log("免费备用订阅不可用：没有可测试的免费源。")
@@ -4216,10 +4615,15 @@ def run_once(
 
     free_profiles = ensure_profiles_runtime(args, free_profiles, free_profiles_list, "免费备用订阅")
     temp_version = free_profiles.version.get("version") if isinstance(free_profiles.version, dict) else free_profiles.version
+    iface_note = (
+        f"（绕过 TUN，绑定网卡 {free_profiles.interface_name}）"
+        if getattr(free_profiles, "interface_name", "")
+        else ""
+    )
     log(
         "节点范围：免费备用订阅 "
         f"({free_profiles.profile_count} 个订阅，{free_profiles.node_count} 个节点) "
-        f"通过 {free_profiles.core_path.name} {temp_version or ''}".rstrip()
+        f"通过 {free_profiles.core_path.name} {temp_version or ''}{iface_note}".rstrip()
     )
     free_results = test_profiles_runtime(free_profiles, args)
     print_results(free_results, args)
@@ -4232,7 +4636,7 @@ def run_once(
             free_results,
             free_profiles,
             args,
-            route_chain,
+            switch_route_chain,
             active_config_path,
         )
         if switch_outcome.source_type:
@@ -4241,7 +4645,7 @@ def run_once(
             route_failure_streak = 0
             route_ok = True
             active_config_path = switch_outcome.config_path or active_config_path
-            return finish(False)
+            return finish(False, switched=switch_outcome.switched)
         if switch_outcome.rollback_failed:
             return finish(True)
         if switch_outcome.route_ok is False:
@@ -4293,9 +4697,16 @@ def wait_for_next_check(seconds: float, should_stop: Callable[[], bool]) -> None
         time.sleep(min(0.2, remaining))
 
 
+def blocked_regions_arg(value: str) -> frozenset[str]:
+    try:
+        return antigravity_probe.parse_blocked_regions(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="持续监控本地 Clash Verge / Mihomo 的 ChatGPT 连通性。"
+        description="持续监控本地 Clash Verge / Mihomo 的 Codex 和 Antigravity 连通性。"
     )
     parser.add_argument("--api", help="Clash API 地址，例如 http://127.0.0.1:9097")
     parser.add_argument("--unix-socket", help="Clash API Unix socket 路径")
@@ -4310,7 +4721,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--interval", type=positive_int, default=300, help="检查间隔上限秒数，默认 300（5 分钟）")
     parser.add_argument("--retry-interval", type=positive_int, default=30, help="启动及出错后重置的检查间隔秒数，默认 30，不超过 --interval")
     parser.add_argument("--interval-step", type=positive_int, default=30, help="每轮无错误检查后增加的间隔秒数，默认 30")
-    parser.add_argument("--timeout", type=positive_int, default=5000, help="节点延迟测试超时时间，单位毫秒")
+    parser.add_argument("--timeout", type=positive_int, default=5000, help="节点延迟测试及 Antigravity 探测的超时时间，单位毫秒")
     parser.add_argument(
         "--route-retries",
         type=positive_int,
@@ -4339,7 +4750,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--codex-auth-mode", choices=("auto", "none", "chatgpt", "api-key"), default="auto", help="auto：network 免登录，generation 自动读取凭据；none：免登录；chatgpt/api-key：显式鉴权")
     parser.add_argument("--codex-auth-file", help="显式鉴权/生成验证使用的 Codex auth.json 路径；默认免登录测试不读取")
     parser.add_argument("--probe-mode", choices=("network", "generation"), default="network", help="默认 network：免登录检查 API/WS 入口；显式鉴权时验证 WS ping-pong；generation：真实 SSE 和 WS 生成")
-    parser.add_argument("--stream-timeout", type=positive_int, default=45, help="每项真实 API/SSE/WS 探测的总时限秒数")
+    parser.add_argument("--no-antigravity-probe", action="store_true", help="关闭默认的 Antigravity 免登录 API、Google/Cloudflare 地区检测和熔断")
+    parser.add_argument(
+        "--no-antigravity-switch",
+        dest="antigravity_switch",
+        action="store_false",
+        default=True,
+        help="保留 Antigravity 探测日志，但不因 Antigravity 地区不支持或连接失败触发自动切换",
+    )
+    parser.add_argument(
+        "--antigravity-blocked-regions",
+        type=blocked_regions_arg,
+        default=antigravity_probe.DEFAULT_UNSUPPORTED_REGIONS,
+        help="Antigravity 不支持的国家/地区代码（逗号分隔，默认 CN,HK,MO,RU,BY,CU,IR,KP,SY）",
+    )
+    parser.add_argument(
+        "--antigravity-client-log", nargs="?", type=Path, const=antigravity_probe.DEFAULT_CLIENT_LOG, metavar="PATH",
+        help="始终输出 Antigravity 客户端地区拒绝记录（含历史）；省略路径时使用 macOS 默认日志",
+    )
+    parser.add_argument("--stream-timeout", type=positive_int, default=45, help="每项 Codex API/SSE/WS 探测的总时限秒数")
     parser.add_argument("--openai-api-url", help="模型接口；免登录时默认 Codex 官方后端，显式鉴权时按认证方式选择")
     parser.add_argument("--openai-sse-url", help="SSE 接口；免登录时仅用于路由识别，生成模式才发送请求")
     parser.add_argument("--openai-websocket-url", help="WebSocket 接口；免登录时检查升级请求的认证响应")
@@ -4483,6 +4912,8 @@ def main() -> int:
     route_failure_streak = 0
     active_config_path = ""
     previous_log_state: tuple[Any, ...] | None = None
+    active_node_since: float | None = None
+    last_antigravity_node = ""
     current_interval: int | None = None
 
     if not args.once:
@@ -4523,6 +4954,8 @@ def main() -> int:
                     route_failure_streak=route_failure_streak,
                     active_config_path=active_config_path,
                     previous_log_state=previous_log_state,
+                    active_node_since=active_node_since,
+                    last_antigravity_node=last_antigravity_node,
                 )
                 owned_profiles = outcome.owned_profiles
                 free_profiles = outcome.free_profiles
@@ -4530,6 +4963,8 @@ def main() -> int:
                 route_failure_streak = outcome.route_failure_streak
                 active_config_path = outcome.active_config_path
                 previous_log_state = outcome.log_state
+                active_node_since = outcome.active_node_since or active_node_since
+                last_antigravity_node = outcome.last_antigravity_node
                 round_had_errors = (
                     outcome.had_errors or outcome.no_available_chatgpt_node
                     or outcome.route_ok is not True

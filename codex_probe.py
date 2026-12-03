@@ -18,7 +18,7 @@ import struct
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 
@@ -249,24 +249,40 @@ def http_error(status: int) -> ProbeError:
 def open_http(url: str, port: int, cfg: Settings, deadline: Deadline, payload: dict[str, Any] | None = None,
               *, expected_statuses: tuple[int, ...] = (200,), extra_headers: dict[str, str] | None = None) -> tuple[Any, Any, Any]:
     validate_destination(url, cfg.credentials, "https")
-    parsed = urlparse(url)
-    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=deadline.remaining(), context=tls_context())
-    conn.set_tunnel(parsed.hostname, 443)
     headers = cfg.credentials.headers()
     headers["Accept"] = "text/event-stream" if payload is not None else "application/json"
     headers["Accept-Encoding"] = "identity"
     headers["Content-Type"] = "application/json"
     headers.update(extra_headers or {})
+    return open_proxy_https(
+        url, port, deadline, context=tls_context(), headers=headers,
+        payload=payload, expected_statuses=expected_statuses,
+    )
+
+
+def open_proxy_https(
+    url: str, port: int, deadline: Deadline, *, context: ssl.SSLContext,
+    headers: dict[str, str], payload: dict[str, Any] | None = None,
+    expected_statuses: tuple[int, ...] | None = None,
+    observe_connection: Callable[[str, int], None] | None = None,
+) -> tuple[Any, Any, Any]:
+    """Open a caller-validated HTTPS URL over the local proxy, without redirects."""
+    parsed = urlparse(url)
+    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=deadline.remaining(), context=context)
+    conn.set_tunnel(parsed.hostname, 443)
     path = parsed.path + ("?" + parsed.query if parsed.query else "")
     try:
         conn.connect()
         sock = conn.sock
+        if observe_connection is not None:
+            observe_connection(parsed.hostname or "", sock.getsockname()[1])
         deadline.arm(sock)
         conn.request("POST" if payload is not None else "GET", path,
                      body=json.dumps(payload).encode() if payload is not None else None, headers=headers)
         deadline.arm(sock)
         response = conn.getresponse()
-        if response.status not in expected_statuses:
+        if expected_statuses is not None and response.status not in expected_statuses:
+            response.close()
             raise http_error(response.status)
         return conn, response, sock
     except BaseException:

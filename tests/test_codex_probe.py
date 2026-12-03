@@ -599,8 +599,10 @@ class HttpAndPolicyTests(Offline):
         self.assertIn("连续 2 次", message)
 
     def test_blocked_route_does_not_test_or_switch_nodes_even_in_current_only_mode(self):
+        args = self.args()
+        args.no_antigravity_probe = True
         with mock.patch.object(m, "api_json", side_effect=[{"mixed-port": 7897}, {"proxies": {}}]), mock.patch.object(m, "base_proxy_names_for_args", return_value=set()), mock.patch.object(m, "guarded_comprehensive_route_check", return_value=(None, "401")), mock.patch.object(m, "fetch_rules", return_value=[]), mock.patch.object(m, "log"), mock.patch.object(m, "auto_switch_if_needed") as switch, mock.patch.object(m, "run_delay_checks") as delay:
-            outcome = m.run_once(m.Controller(), {}, self.args(), [], route_failure_streak=1)
+            outcome = m.run_once(m.Controller(), {}, args, [], route_failure_streak=1)
         switch.assert_not_called()
         delay.assert_not_called()
         self.assertEqual(1, outcome.route_failure_streak)

@@ -1,6 +1,6 @@
 # Clash Verge Codex Monitor
 
-一个用于在终端持续监控本地 Clash Verge / Mihomo 节点 Codex 连通性的 Python 脚本。默认免登录检查 Codex API 和 WebSocket 升级入口，不需要本机安装或登录 Codex，不需要 API Key，也不发送模型生成请求；也可显式启用鉴权或 SSE/WS 生成验证。它检查当前路由、隔离测试订阅节点，并在连续网络失败后尝试恢复连接。运行时需要同目录的 `codex_probe.py`，无需打开或操作桌面 App。
+一个用于在终端持续监控本地 Clash Verge / Mihomo 的 Codex 和 Antigravity 连通性的 Python 脚本。默认免登录检查 Codex API、WebSocket 升级入口和 Antigravity API。Codex 可显式启用鉴权或 SSE/WS 生成验证。脚本通过当前路由执行探测，并在 Codex 连续网络失败后隔离测试订阅节点、尝试恢复连接。运行时需要同目录的 `codex_probe.py` 和 `antigravity_probe.py`。
 
 节点优先级固定为：
 
@@ -15,8 +15,10 @@
 
 - 自动发现 Clash Verge / Mihomo 控制接口。
 - macOS 每轮读取系统实际代理设置，单独报告 HTTP/HTTPS/SOCKS 是否指向当前 Clash mixed-port。系统代理关闭、端口不匹配、PAC/自动发现或读取失败会明确提示；警告会缩短检查间隔，但不会作为节点故障触发切换。HTTP/HTTPS 正常时允许 SOCKS 关闭。Clash 启用 TUN 时提示依赖 TUN，仍不声称验证了实际流量接管。
-- 系统代理异常时输出诊断明细，正常时不重复列出各协议设置；`--once` 退出码仍表示显式代理的所选验证范围，系统代理设置正常也不能证明桌面应用实际采用了它。
+- 系统代理异常时输出诊断明细，正常时不重复列出各协议设置。系统代理状态反映设置情况，应用的实际流量需要单独验证。
 - 默认 `network` 模式：通过代理建立 TLS，匿名访问 Codex 模型接口和 WebSocket 升级入口。识别预期的 HTTP 401 JSON 认证响应，证明入口可达；不读取本地 Codex 凭据或 provider 配置，不触发模型推理，不使用生成 token。
+- 每轮通过当前 mixed-port 免登录检查 Antigravity 模型目录接口，并通过 Google 自身 GeoIP（`www.youtube.com/premium` 的 `INNERTUBE_CONTEXT_GL`）与 Cloudflare Trace（`/cdn-cgi/trace` 的 `loc`）交叉核对出口地区及 Clash 实时节点一致性。
+- 默认开启 Antigravity 地区资格与自动切换闭环：当 Google 判定出口地区属于不支持名单（默认 `CN,HK,MO,RU,BY,CU,IR,KP,SY`）、API 不可达、或本机 Antigravity 客户端日志在当前节点生效后出现新的 `403 LOCATION_NOT_ELIGIBLE` / `400 FAILED_PRECONDITION` 时，达到失败阈值后会自动切换并只接受同时满足 Codex 与 Antigravity 地区的候选节点；可用 `--no-antigravity-switch` 关闭 Antigravity 触发切换。
 - 可选显式鉴权网络测试：通过 `--codex-auth-mode chatgpt` 或 `api-key` 验证真实鉴权、模型列表 HTTP 200、WebSocket 101 握手及随机 ping/pong 往返。
 - ChatGPT 登录模式额外访问真实网页首页；即使 `/cdn-cgi/trace` 返回 200，也会显示首页是否被 Cloudflare challenge 拦截。该网页层挑战不参与节点淘汰，最终仍以真实鉴权 API 和 WebSocket 探测决定是否切换，避免所有节点被反复轮换。
 - 可选 `generation` 模式：SSE、WebSocket 都要收到正确文本及 `response.completed` 才通过。生成模型必须显式选择，不自动继承桌面端模型。
@@ -82,7 +84,7 @@
 ./monitor_clash_verge.py --codex-auth-mode api-key --current-only --no-auto-switch --once
 ```
 
-启动后立即执行首轮网络/协议检查，后续间隔默认按 30、60、90、…、300 秒逐轮增加，到 5 分钟后保持。路由探测失败或受阻、重试后才成功、发生异常时，间隔重置为 30 秒；后续无错误轮次再每次增加 30 秒，连续出错则保持 30 秒。即使本轮通过切换恢复了连接，也会先回到短间隔观察。
+启动后立即执行首轮网络/协议检查，后续间隔默认按 30、60、90、…、300 秒逐轮增加，到 5 分钟后保持。Codex 或 Antigravity 探测失败或受阻、重试后才成功、发生异常时，间隔重置为 30 秒。后续无错误轮次再每次增加 30 秒，连续出错则保持 30 秒。即使本轮通过切换恢复了连接，也会先回到短间隔观察。
 
 `--interval` 设置间隔上限（默认 300 秒），`--retry-interval` 设置启动及出错后的间隔（默认 30 秒），`--interval-step` 设置每轮增量（默认 30 秒）。起始间隔不会超过上限。间隔按两轮开始时间计算，检查耗时会扣除；单轮耗时超过目标间隔时，结束后立即开始下一轮，不会并发补跑。每次重启都从短间隔重新开始。
 
@@ -132,13 +134,17 @@ Clash Verge 服务模式可能使用 `/var/run/clash-verge-service/users/<UID>/v
 
 - `--codex-auth-mode`：`auto`（默认）在网络模式中免登录，在生成模式中优先使用 Codex 登录文件、缺少登录时读取 API Key；`none` 明确选择免登录网络测试；`chatgpt` / `api-key` 显式启用对应鉴权验证。
 - `--codex-auth-file`：指定显式鉴权/生成验证使用的 Codex `auth.json`；只读，不自动刷新、修改或复制。默认免登录测试不读取此文件。
-- `--probe-mode`：`network`（默认免登录，无模型生成）或 `generation`（需要有效凭据，验证 SSE 和 WebSocket 完整生成）。
+- `--probe-mode`：Codex 验证模式。`network`（默认免登录，无模型生成）或 `generation`（需要有效凭据，验证 SSE 和 WebSocket 完整生成）。
+- 使用 `--no-antigravity-probe` 关闭 Antigravity API、Google/Cloudflare 地区检测和客户端日志熔断。
+- 使用 `--no-antigravity-switch` 保留 Antigravity 探测日志，但不因 Antigravity 地区不支持或连接失败触发自动切换。
+- 使用 `--antigravity-blocked-regions` 自定义 Antigravity 不支持的国家/地区代码（逗号分隔，默认 `CN,HK,MO,RU,BY,CU,IR,KP,SY`）。
+- 使用 `--antigravity-client-log [PATH]` 始终输出客户端日志中最近一次 Google 地区拒绝记录（含历史）；默认也会静默监测 `~/Library/Logs/Antigravity/language_server.log` 在当前节点切换之后新出现的拒绝以触发实时熔断。
 - `--openai-stream-model`：生成模式必须显式指定模型，也可通过 `OPENAI_STREAM_TEST_MODEL` 设置；网络模式不使用模型。
-- `--stream-timeout`：每项真实 API/SSE/WS 探测的总时限，默认 45 秒，与节点延迟测试的 `--timeout` 分开。
+- `--stream-timeout`：每项 Codex API/SSE/WS 探测的总时限，默认 45 秒。
 - `--interval`：监控间隔上限，默认 300 秒（5 分钟）。
 - `--retry-interval`：启动及出错后重置的间隔，默认 30 秒，不超过间隔上限。
 - `--interval-step`：每轮无错误后增加的间隔，默认 30 秒。
-- `--timeout`：节点延迟测试超时时间，默认 5000 毫秒。
+- `--timeout`：节点延迟测试及 Antigravity 探测超时时间，默认 5000 毫秒。
 - `--route-retries`：每轮综合路由探测次数，默认 3。
 - `--failure-threshold`：连续失败多少轮后才允许切换，默认 2。
 - `--slow`：超过该延迟标记为偏慢，默认 1200 毫秒。
@@ -167,7 +173,7 @@ Clash Verge 服务模式可能使用 `/var/run/clash-verge-service/users/<UID>/v
 正常检查通过且系统代理无异常时，每轮仅输出一行时间和验证结果，终端与文件保持一致，不再重复打印系统代理设置、路由、标题、协议详情、空行或等待倒计时。正常的路由变化和后续无错误的恢复轮次也使用简短输出。例如：
 
 ```text
-2026-09-21 12:30:00 | Codex 免登录连通性验证：通过
+2026-09-21 12:30:00 | Codex 免登录连通性验证：通过 | Antigravity API：可达（匿名 HTTP 401，入口正常） | 出口地区：Google SG / Cloudflare SG（与 Antigravity 同节点 新加坡 02）
 ```
 
 验证失败或受阻、系统代理异常、重试后成功以及本轮故障恢复时保留详细日志；持续异常的每轮也保留诊断原因。候选节点测试、切换及 `--always-test-nodes` 指定的节点检查仍保留操作记录。启动和停止时仍记录会话信息。
@@ -195,6 +201,12 @@ nohup ./monitor_clash_verge.py > /dev/null 2>&1 &
 
 ## 说明
 
+Antigravity 探测向 `https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels` 发送匿名目录查询，并结合 Google 自身 GeoIP（`https://www.youtube.com/premium` 的 `INNERTUBE_CONTEXT_GL`）与 Cloudflare Trace（`https://www.cloudflare.com/cdn-cgi/trace` 的 `loc`）交叉判断出口地区。脚本读取 Clash `/connections` 核对三者是否走同一节点，并检查 `aicode.googleapis.com` 与 `generativelanguage.googleapis.com` 的分流一致性；若 Google 与 Cloudflare 地区不一致，会在日志中提示“疑似 Google IP 送中或双栈分流差异”。
+
+地区资格默认以与 Antigravity 同节点的 Google GeoIP 为准（Google 节点分流不同时不会误判切换）；命中不支持地区（默认 `CN,HK,MO,RU,BY,CU,IR,KP,SY`）或 API 不可达时，会自动计入失败次数并在候选节点与切后复查阶段淘汰不合规节点。如需恢复仅按 Codex 切换，可传 `--no-antigravity-switch`。
+
+客户端日志熔断会对比日志时间与当前节点生效/切换时间戳：早于当前节点生效时间的拒绝仅作为“历史”展示（传 `--antigravity-client-log` 时输出）；晚于当前节点生效时间的新 `403 LOCATION_NOT_ELIGIBLE` 或 `400 FAILED_PRECONDITION` 会立即触发当前节点熔断并推动自动切换，切换成功后自动更新时间戳水印，避免旧日志误杀新节点。
+
 脚本默认会排除香港节点，并跳过名称中类似“剩余流量”“套餐到期”的订阅信息节点。可以通过 `--exclude-regex` 和 `--skip-candidate-regex` 调整匹配规则。
 
 默认把 Clash Verge `profiles.yaml` 中由你添加的远程订阅视为自有/可信，把内置免费源和 `--free-url` 视为免费备用。若 `profiles.yaml` 里也混有公共订阅，请使用 `--trusted-profile-uid` 明确可信 UID；所有可信候选失败后，才会考虑未列入白名单的订阅和免费源。
@@ -214,7 +226,7 @@ nohup ./monitor_clash_verge.py > /dev/null 2>&1 &
 日志示例：
 
 ```text
-2026-09-21 12:30:00 | Codex 免登录连通性验证：通过
+2026-09-21 12:30:00 | Codex 免登录连通性验证：通过 | Antigravity API：可达（匿名 HTTP 401，Google 地区资格未验证） | 出口地区（Cloudflare）：SG（与 Antigravity 同节点 新加坡 02）
 2026-09-21 12:30:00 | Codex 网络/协议验证：通过
 2026-09-21 12:30:00 | Codex 生成验证：通过
 Codex 网络/协议验证：受阻 - API：鉴权失败，HTTP 401（请求失败）；本轮停止节点切换
@@ -222,6 +234,6 @@ Codex 网络/协议验证：受阻 - API：鉴权失败，HTTP 401（请求失�
 
 `--strict-stream-probes` 保留为 `--probe-mode generation` 的兼容参数，需同时指定探测模型。`--quick-route-only` 和三个 `--skip-*-probe` 参数已停用，应通过 `--probe-mode` 明确选择验证范围。默认网络测试不读取登录文件、环境 API Key 或本地 provider 配置，登录缺失、损坏或过期都不会阻止测试。仅显式鉴权/生成测试要求有效凭据；生成模式还必须指定模型，且不支持 `--codex-auth-mode none`。仅存于系统钥匙串的凭据无法用于显式 ChatGPT 鉴权测试，可改用 API Key 模式。
 
-`--once` 退出码：0 表示所选验证范围通过，1 表示网络/协议验证失败，2 表示控制接口错误，3 表示订阅/配置检查错误，4 表示日志文件错误，5 表示鉴权、额度、配置或其他原因导致验证受阻。
+`--once` 退出码：0 表示所选 Codex 验证通过，1 表示 Codex 网络/协议验证失败，2 表示控制接口错误，3 表示订阅/配置检查错误，4 表示日志文件错误，5 表示鉴权、额度、配置或其他原因导致 Codex 验证受阻。
 
 测试：`python3 -m unittest discover -s tests -v`。单元测试使用模拟的网络响应；实际联机验证使用上面的 `--current-only --no-auto-switch --once` 命令。后端探测验证指定代理的真实业务链路，不覆盖桌面 UI、其他插件和长时间空闲后的重连行为。
