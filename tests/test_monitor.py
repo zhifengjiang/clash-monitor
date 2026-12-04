@@ -2286,6 +2286,19 @@ class MinimalSecurityTests(OfflineTestCase):
         self.assertEqual("example.com", proxy.get("servername"))
         self.assertTrue(proxy.get("tls"))
 
+    def test_default_free_subscriptions_have_at_least_five_https_sources_with_fallbacks(
+        self,
+    ) -> None:
+        urls = monitor.DEFAULT_FREE_SUBSCRIPTION_URLS
+        self.assertGreaterEqual(len(urls), 5)
+        self.assertEqual(len(urls), len(set(urls)))
+        for url in urls:
+            self.assertTrue(url.startswith("https://"))
+            fallbacks = monitor.FREE_SUBSCRIPTION_FALLBACK_URLS.get(url, ())
+            self.assertGreaterEqual(len(fallbacks), 1)
+            for fb in fallbacks:
+                self.assertTrue(fb.startswith("https://"))
+
     def test_discover_free_profiles_uses_fallback_and_preserves_valid_cache_on_empty_html(
         self,
     ) -> None:

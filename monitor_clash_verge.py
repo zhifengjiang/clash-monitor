@@ -56,22 +56,37 @@ DEFAULT_CHATGPT_WEB_URL = "https://chatgpt.com/"
 DEFAULT_EXCLUDE_REGEX = r"香港|港|🇭🇰|Hong\s*Kong|HongKong|\bHKG\b|\bHK(?:\b|[0-9_-])"
 DEFAULT_SKIP_CANDIDATE_REGEX = r"剩余流量|套餐到期|距离下次重置|Traffic|Expire|Reset"
 DEFAULT_FREE_SUBSCRIPTION_URLS = (
-    "https://raw.githubusercontent.com/PuddinCat/BestClash/main/proxies.yaml",
-    "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
-    "https://raw.githubusercontent.com/shaoyouvip/free/refs/heads/main/all.yaml",
+    "https://raw.githubusercontent.com/hello-world-1989/cn-news/main/clash-free.yaml",
+    "https://raw.githubusercontent.com/ripaojiedian/freenode/main/clash",
+    "https://raw.githubusercontent.com/Ruk1ng001/freeSub/main/clash.yaml",
+    "https://raw.githubusercontent.com/zhuhaiuk/free-nodes/main/clash_config.yaml",
+    "https://raw.githubusercontent.com/cbusifabcap/daily_free_vpn/main/sub/Clash.yml",
+    "https://raw.githubusercontent.com/go4sharing/sub/main/sub.yaml",
 )
 FREE_SUBSCRIPTION_FALLBACK_URLS: dict[str, tuple[str, ...]] = {
-    "https://raw.githubusercontent.com/PuddinCat/BestClash/main/proxies.yaml": (
-        "https://cdn.jsdelivr.net/gh/PuddinCat/BestClash@main/proxies.yaml",
-        "https://fastly.jsdelivr.net/gh/PuddinCat/BestClash@main/proxies.yaml",
+    "https://raw.githubusercontent.com/hello-world-1989/cn-news/main/clash-free.yaml": (
+        "https://cdn.jsdelivr.net/gh/hello-world-1989/cn-news@main/clash-free.yaml",
+        "https://fastly.jsdelivr.net/gh/hello-world-1989/cn-news@main/clash-free.yaml",
     ),
-    "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub": (
-        "https://cdn.jsdelivr.net/gh/Pawdroid/Free-servers@main/sub",
-        "https://fastly.jsdelivr.net/gh/Pawdroid/Free-servers@main/sub",
+    "https://raw.githubusercontent.com/ripaojiedian/freenode/main/clash": (
+        "https://cdn.jsdelivr.net/gh/ripaojiedian/freenode@main/clash",
+        "https://fastly.jsdelivr.net/gh/ripaojiedian/freenode@main/clash",
     ),
-    "https://raw.githubusercontent.com/shaoyouvip/free/refs/heads/main/all.yaml": (
-        "https://cdn.jsdelivr.net/gh/shaoyouvip/free@main/all.yaml",
-        "https://fastly.jsdelivr.net/gh/shaoyouvip/free@main/all.yaml",
+    "https://raw.githubusercontent.com/Ruk1ng001/freeSub/main/clash.yaml": (
+        "https://cdn.jsdelivr.net/gh/Ruk1ng001/freeSub@main/clash.yaml",
+        "https://fastly.jsdelivr.net/gh/Ruk1ng001/freeSub@main/clash.yaml",
+    ),
+    "https://raw.githubusercontent.com/zhuhaiuk/free-nodes/main/clash_config.yaml": (
+        "https://cdn.jsdelivr.net/gh/zhuhaiuk/free-nodes@main/clash_config.yaml",
+        "https://fastly.jsdelivr.net/gh/zhuhaiuk/free-nodes@main/clash_config.yaml",
+    ),
+    "https://raw.githubusercontent.com/cbusifabcap/daily_free_vpn/main/sub/Clash.yml": (
+        "https://cdn.jsdelivr.net/gh/cbusifabcap/daily_free_vpn@main/sub/Clash.yml",
+        "https://fastly.jsdelivr.net/gh/cbusifabcap/daily_free_vpn@main/sub/Clash.yml",
+    ),
+    "https://raw.githubusercontent.com/go4sharing/sub/main/sub.yaml": (
+        "https://cdn.jsdelivr.net/gh/go4sharing/sub@main/sub.yaml",
+        "https://fastly.jsdelivr.net/gh/go4sharing/sub@main/sub.yaml",
     ),
 }
 VIRTUAL_INTERFACE_PREFIXES = (
