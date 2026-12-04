@@ -2205,23 +2205,19 @@ class MinimalSecurityTests(OfflineTestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             profile_path = Path(temp_dir) / "sub.yaml"
-            profile_path.write_text(
-                json.dumps(
+            profile_data = {
+                "proxies": [
                     {
-                        "proxies": [
-                            {
-                                "name": "NodeA",
-                                "type": "ss",
-                                "server": "198.51.100.1",
-                                "port": 443,
-                                "cipher": "aes-256-gcm",
-                                "password": "secret",
-                            }
-                        ]
+                        "name": "NodeA",
+                        "type": "ss",
+                        "server": "198.51.100.1",
+                        "port": 443,
+                        "cipher": "aes-256-gcm",
+                        "password": "secret",
                     }
-                ),
-                encoding="utf-8",
-            )
+                ]
+            }
+            profile_path.write_text(json.dumps(profile_data), encoding="utf-8")
             profile = monitor.RemoteProfile(
                 uid="p1",
                 name="Sub1",
@@ -2229,21 +2225,26 @@ class MinimalSecurityTests(OfflineTestCase):
                 source_type="owned",
             )
             args = SimpleNamespace(_isolated_interface_name="en0")
-            config, _targets, _count = monitor.build_all_profiles_config(
-                args,
-                controller_port=19091,
-                mixed_port=17891,
-                profiles=[profile],
-            )
-            self.assertEqual("en0", config.get("interface-name"))
+            with mock.patch.object(
+                monitor,
+                "load_yaml_data",
+                return_value=profile_data,
+            ):
+                config, _targets, _count = monitor.build_all_profiles_config(
+                    args,
+                    controller_port=19091,
+                    mixed_port=17891,
+                    profiles=[profile],
+                )
+                self.assertEqual("en0", config.get("interface-name"))
 
-            no_tun_config, _targets, _count = monitor.build_all_profiles_config(
-                SimpleNamespace(_isolated_interface_name=""),
-                controller_port=19091,
-                mixed_port=17891,
-                profiles=[profile],
-            )
-            self.assertNotIn("interface-name", no_tun_config)
+                no_tun_config, _targets, _count = monitor.build_all_profiles_config(
+                    SimpleNamespace(_isolated_interface_name=""),
+                    controller_port=19091,
+                    mixed_port=17891,
+                    profiles=[profile],
+                )
+                self.assertNotIn("interface-name", no_tun_config)
 
             process = mock.Mock()
             process.poll.return_value = None
