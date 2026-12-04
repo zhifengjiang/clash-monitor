@@ -2369,6 +2369,119 @@ class MinimalSecurityTests(OfflineTestCase):
             )
             self.assertEqual(1, len(preserved_data["proxies"]))
 
+    def test_select_base_switch_groups_explains_empty_proxy_groups(self) -> None:
+        with self.assertRaises(monitor.ProfileError) as raised:
+            monitor.select_base_switch_groups(
+                {"proxies": [{"name": "N1", "type": "ss"}], "proxy-groups": [], "rules": []},
+                SimpleNamespace(switch_group=None),
+                "https://chatgpt.com/cdn-cgi/trace",
+                route_chain=["rule", "未知"],
+            )
+        self.assertIn("没有任何 select 策略组", str(raised.exception))
+
+    def test_run_once_closes_newly_created_runtime_on_profile_error(self) -> None:
+        controller = monitor.Controller(base_url="http://127.0.0.1:9097")
+        args = SimpleNamespace(
+            proxy_port=7897,
+            url="https://chatgpt.com/cdn-cgi/trace",
+            failure_threshold=1,
+            no_auto_switch=False,
+            no_antigravity_probe=True,
+            no_antigravity_switch=True,
+            always_test_nodes=False,
+            current_only=False,
+            no_free_backup=True,
+            include_groups=False,
+            trusted_profile_uid=None,
+            antigravity_client_log=None,
+        )
+        new_runtime = SimpleNamespace(
+            version={"version": "v1.19.33"},
+            core_path=Path("/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"),
+            profile_count=1,
+            node_count=1,
+            interface_name="en1",
+            targets={
+                "Sub / NodeA": monitor.NodeTarget(
+                    api_name="Sub / NodeA",
+                    name="NodeA",
+                    proxy_type="Shadowsocks",
+                    subscription="Sub",
+                    source_type="owned",
+                )
+            },
+            close=mock.Mock(),
+        )
+        owned_results = [
+            monitor.DelayResult(
+                api_name="Sub / NodeA",
+                name="NodeA",
+                proxy_type="Shadowsocks",
+                subscription="Sub",
+                ok=True,
+                delay_ms=100,
+            )
+        ]
+
+        def api_response(_ctrl: object, path: str, **_kwargs: object) -> object:
+            if path == "/configs":
+                return {"mode": "rule", "mixed-port": 7897}
+            if path == "/proxies":
+                return {"proxies": {"GLOBAL": {"type": "Selector", "now": "DIRECT", "all": []}}}
+            raise AssertionError(f"unexpected path {path}")
+
+        with (
+            mock.patch.object(monitor, "api_json", side_effect=api_response),
+            mock.patch.object(monitor, "detect_active_runtime_config", return_value=""),
+            mock.patch.object(monitor, "base_proxy_names_for_args", return_value=set()),
+            mock.patch.object(monitor, "system_proxy_status", return_value=(True, "ok")),
+            mock.patch.object(monitor, "fetch_rules", return_value=[]),
+            mock.patch.object(monitor, "print_header", return_value=None),
+            mock.patch.object(monitor, "log", return_value=None),
+            mock.patch.object(
+                monitor,
+                "guarded_comprehensive_route_check",
+                return_value=(False, "offline"),
+            ),
+            mock.patch.object(
+                monitor,
+                "current_route_chain",
+                return_value=["rule", "未知"],
+            ),
+            mock.patch.object(monitor, "route_source_type", return_value="owned"),
+            mock.patch.object(
+                monitor,
+                "auto_switch_if_needed",
+                return_value=monitor.SwitchOutcome(route_ok=False),
+            ),
+            mock.patch.object(monitor, "discover_remote_profiles", return_value=[]),
+            mock.patch.object(
+                monitor,
+                "ensure_profiles_runtime",
+                return_value=new_runtime,
+            ),
+            mock.patch.object(
+                monitor,
+                "test_profiles_runtime",
+                return_value=owned_results,
+            ),
+            mock.patch.object(monitor, "print_results", return_value=None),
+            mock.patch.object(
+                monitor,
+                "switch_to_full_subscription_node",
+                side_effect=monitor.ProfileError("no selector"),
+            ),
+        ):
+            with self.assertRaises(monitor.ProfileError):
+                monitor.run_once(
+                    controller,
+                    version={"version": "v1.19.33"},
+                    args=args,
+                    hints=[],
+                )
+
+        new_runtime.close.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

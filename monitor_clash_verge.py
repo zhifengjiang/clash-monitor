@@ -2715,6 +2715,11 @@ def select_base_switch_groups(
             raise ProfileError(
                 "ChatGPT 当前路径经过多个 select 策略组，请用 --switch-group 明确指定。"
             )
+        if not selectors:
+            raise ProfileError(
+                "基础配置中没有任何 select 策略组（当前 Clash Verge 可能加载了仅含节点列表的订阅）；"
+                "请先在 Clash Verge 中切换到一个包含 proxy-groups 和 rules 的完整配置，本轮拒绝重载配置。"
+            )
         raise ProfileError(
             "当前运行路径无法与基础配置的 ChatGPT Selector 对应，"
             "本轮拒绝重载配置。"
@@ -4161,6 +4166,55 @@ def run_once(
     active_node_since: float | None = None,
     last_antigravity_node: str = "",
 ) -> RunOutcome:
+    created_runtimes: list[AllProfilesRuntime] = []
+    try:
+        return _run_once_inner(
+            controller,
+            version,
+            args,
+            hints,
+            owned_profiles=owned_profiles,
+            free_profiles=free_profiles,
+            active_source_type=active_source_type,
+            route_failure_streak=route_failure_streak,
+            active_config_path=active_config_path,
+            previous_log_state=previous_log_state,
+            active_node_since=active_node_since,
+            last_antigravity_node=last_antigravity_node,
+            created_runtimes=created_runtimes,
+        )
+    except BaseException:
+        for runtime in created_runtimes:
+            try:
+                runtime.close()
+            except Exception:
+                pass
+        raise
+
+
+def _run_once_inner(
+    controller: Controller,
+    version: Any,
+    args: argparse.Namespace,
+    hints: list[ConfigHint],
+    owned_profiles: AllProfilesRuntime | None = None,
+    free_profiles: AllProfilesRuntime | None = None,
+    active_source_type: str = "owned",
+    route_failure_streak: int = 0,
+    active_config_path: str = "",
+    previous_log_state: tuple[Any, ...] | None = None,
+    active_node_since: float | None = None,
+    last_antigravity_node: str = "",
+    created_runtimes: list[AllProfilesRuntime] | None = None,
+) -> RunOutcome:
+    def track_runtime(
+        previous: AllProfilesRuntime | None,
+        current: AllProfilesRuntime,
+    ) -> AllProfilesRuntime:
+        if created_runtimes is not None and current is not previous:
+            created_runtimes.append(current)
+        return current
+
     args._round_probe_had_errors = False
     args._route_probe_had_errors = False
     configs_data = api_json(controller, "/configs", timeout=5.0)
@@ -4385,11 +4439,14 @@ def run_once(
                 return finish(False)
 
             log("当前配置中的可信节点暂不可用；继续检查其他自有订阅...")
-            owned_profiles = ensure_profiles_runtime(
-                args,
+            owned_profiles = track_runtime(
                 owned_profiles,
-                discover_remote_profiles(args),
-                "自有订阅",
+                ensure_profiles_runtime(
+                    args,
+                    owned_profiles,
+                    discover_remote_profiles(args),
+                    "自有订阅",
+                ),
             )
             owned_results = test_profiles_runtime(owned_profiles, args)
             print_results(owned_results, args)
@@ -4475,11 +4532,14 @@ def run_once(
 
     if route_ok is True:
         log("当前路由可用；按 --always-test-nodes 仅检查自有订阅，不执行切换。")
-        owned_profiles = ensure_profiles_runtime(
-            args,
+        owned_profiles = track_runtime(
             owned_profiles,
-            discover_remote_profiles(args),
-            "自有订阅",
+            ensure_profiles_runtime(
+                args,
+                owned_profiles,
+                discover_remote_profiles(args),
+                "自有订阅",
+            ),
         )
         owned_results = test_profiles_runtime(owned_profiles, args)
         print_results(owned_results, args)
@@ -4504,11 +4564,14 @@ def run_once(
         return finish(True)
 
     log("当前路由不可用，先检查自有全部订阅；如发现可用节点将优先切回/切到自有节点...")
-    owned_profiles = ensure_profiles_runtime(
-        args,
+    owned_profiles = track_runtime(
         owned_profiles,
-        discover_remote_profiles(args),
-        "自有订阅",
+        ensure_profiles_runtime(
+            args,
+            owned_profiles,
+            discover_remote_profiles(args),
+            "自有订阅",
+        ),
     )
     temp_version = owned_profiles.version.get("version") if isinstance(owned_profiles.version, dict) else owned_profiles.version
     iface_note = (
@@ -4628,7 +4691,10 @@ def run_once(
         log("免费备用订阅不可用：没有可测试的免费源。")
         return finish(True)
 
-    free_profiles = ensure_profiles_runtime(args, free_profiles, free_profiles_list, "免费备用订阅")
+    free_profiles = track_runtime(
+        free_profiles,
+        ensure_profiles_runtime(args, free_profiles, free_profiles_list, "免费备用订阅"),
+    )
     temp_version = free_profiles.version.get("version") if isinstance(free_profiles.version, dict) else free_profiles.version
     iface_note = (
         f"（绕过 TUN，绑定网卡 {free_profiles.interface_name}）"
